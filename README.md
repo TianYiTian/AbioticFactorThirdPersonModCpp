@@ -19,6 +19,8 @@
 
 ## 默认按键
 
+默认按键写在 `config.ini` 里。第一次启动时，如果 mod 目录里没有 `config.ini`，DLL 会自动生成一份默认配置。
+
 - `F9`：开启或关闭第三人称
 - `Ctrl+F5` / `Alt+F5`：让角色转向偏移增大或减小
 - `Ctrl+Alt+F5`：重置角色转向偏移
@@ -30,9 +32,31 @@
 - `Ctrl+Alt+F8`：重置相机高度
 - `Ctrl+Alt+F9`：重置相机距离、侧向偏移、高度和角色转向偏移
 
+## 修改按键
+
+编辑 mod 根目录下的 `config.ini`，然后重启游戏。
+
+示例：
+
+```ini
+[Hotkeys]
+ToggleThirdPerson = F9
+FullReset = Ctrl+Alt+F9
+CameraHeightReset = Ctrl+Alt+F8
+```
+
+按键写法不区分大小写，`Ctrl+Alt+F8`、`ctrl+alt+f8`、`Alt+Ctrl+F8` 都可以。支持的修饰键是 `Ctrl` / `Control`、`Alt`、`Shift`。
+
+小键盘写法是 `Num_Zero` 到 `Num_Nine`，例如 `ToggleThirdPerson = Num_Nine`。主键盘数字 9 和小键盘 9 不是同一个键；主键盘 9 写 `Nine`，小键盘 9 写 `Num_Nine`。
+
+不要使用 `Ctrl+Num_Nine` 或 `Ctrl+Alt+Num_Nine`。UE4SS 可能会把 `Ctrl+Num_Nine` 当成生成 UHT headers 的调试快捷键，误触后会开始大量导出文件，可能导致卡顿或退出崩溃。
+
+如果某个配置项写错，mod 会在日志里提示，并让这一项回退到默认按键。不要把两个功能设置成同一个快捷键，否则后面的重复项不会注册。
+
 ## 源码结构
 
 - `CMakeLists.txt`：定义 `AbioticThirdPersonCpp` 这个 UE4SS C++ DLL 目标，并链接 `UE4SS` 和 `PolyHook_2`
+- `config.ini`：默认快捷键配置。发布包可以直接带上；如果用户删除它，DLL 也会在启动时重新生成
 - `include/AbioticThirdPersonCpp.hpp`：mod 主类声明，保存第三人称开关、相机参数、按键请求队列和 native detour 管理对象
 - `src/AbioticThirdPersonCpp.cpp`：UE4SS mod 主逻辑，包括注册快捷键、切换第三人称、写入相机距离/偏移、重置参数，以及把按键请求转到游戏线程执行
 - `include/NativeDetours.hpp`：底层 hook 封装接口，用来开关角色朝向修正和移动方向补偿
@@ -78,6 +102,8 @@ AbioticFactor/AbioticFactor/Binaries/Win64/ue4ss/Mods/AbioticThirdPersonCameraDl
 ```
 
 发布给普通玩家时通常只需要打包 `main.dll`、`enabled.txt` 和安装说明，`main.pdb` 不需要一起打包。
+
+如果要让玩家一开始就能看到可改按键，也把 `config.ini` 一起放进 mod 根目录。
 
 ## 授权说明
 

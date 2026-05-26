@@ -1,12 +1,26 @@
 #include <AbioticThirdPersonCpp.hpp>
 
+#include <algorithm>
+#include <array>
+#include <cctype>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <format>
+#include <optional>
+#include <sstream>
 #include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 #include <DynamicOutput/Output.hpp>
+#include <Helpers/String.hpp>
 #include <Input/Handler.hpp>
+#include <Input/KeyDef.hpp>
 #include <Unreal/AActor.hpp>
+#include <Unreal/Core/Windows/WindowsHWrapper.hpp>
 #include <Unreal/FProperty.hpp>
 #include <Unreal/Hooks.hpp>
 #include <Unreal/UObject.hpp>
@@ -42,6 +56,490 @@ namespace
     constexpr double kCameraYStep = 5.0;
     constexpr double kCameraZStep = 5.0;
     constexpr double kFixedYawOffsetStep = 5.0;
+
+    struct HotkeyBinding
+    {
+        RC::Input::Key key{};
+        RC::Input::Handler::ModifierKeyArray modifiers{};
+        bool has_modifiers{false};
+        std::string display{};
+    };
+
+    struct HotkeyParseResult
+    {
+        bool success{false};
+        HotkeyBinding binding{};
+        std::string error{};
+    };
+
+    const std::array<std::pair<std::string_view, std::string_view>, 14> kDefaultHotkeys{{
+        {"ToggleThirdPerson", "F9"},
+        {"FullReset", "Ctrl+Alt+F9"},
+        {"FixedYawIncrease", "Ctrl+F5"},
+        {"FixedYawDecrease", "Alt+F5"},
+        {"FixedYawReset", "Ctrl+Alt+F5"},
+        {"CameraDistanceIncrease", "Ctrl+F6"},
+        {"CameraDistanceDecrease", "Alt+F6"},
+        {"CameraDistanceReset", "Ctrl+Alt+F6"},
+        {"CameraSideIncrease", "Ctrl+F7"},
+        {"CameraSideDecrease", "Alt+F7"},
+        {"CameraSideReset", "Ctrl+Alt+F7"},
+        {"CameraHeightIncrease", "Ctrl+F8"},
+        {"CameraHeightDecrease", "Alt+F8"},
+        {"CameraHeightReset", "Ctrl+Alt+F8"},
+    }};
+
+    constexpr std::string_view kDefaultConfigText = R"(# AbioticThirdPersonCpp hotkey config
+# Edit values on the right side, then restart the game.
+# Supported modifiers: Ctrl, Control, Alt, Shift
+# Examples: F9, Ctrl+F6, Ctrl+Alt+F8
+# Numpad keys use Num_Zero through Num_Nine.
+# Avoid Ctrl+Num_Nine and Ctrl+Alt+Num_Nine because UE4SS may use Ctrl+Num_Nine for UHT header dumping.
+
+[Hotkeys]
+ToggleThirdPerson = F9
+FullReset = Ctrl+Alt+F9
+
+FixedYawIncrease = Ctrl+F5
+FixedYawDecrease = Alt+F5
+FixedYawReset = Ctrl+Alt+F5
+
+CameraDistanceIncrease = Ctrl+F6
+CameraDistanceDecrease = Alt+F6
+CameraDistanceReset = Ctrl+Alt+F6
+
+CameraSideIncrease = Ctrl+F7
+CameraSideDecrease = Alt+F7
+CameraSideReset = Ctrl+Alt+F7
+
+CameraHeightIncrease = Ctrl+F8
+CameraHeightDecrease = Alt+F8
+CameraHeightReset = Ctrl+Alt+F8
+)";
+
+    auto trim(std::string_view input) -> std::string
+    {
+        auto begin = input.begin();
+        auto end = input.end();
+        while (begin != end && std::isspace(static_cast<unsigned char>(*begin)))
+        {
+            ++begin;
+        }
+
+        while (begin != end && std::isspace(static_cast<unsigned char>(*(end - 1))))
+        {
+            --end;
+        }
+
+        return std::string{begin, end};
+    }
+
+    auto to_lower_ascii(std::string_view input) -> std::string
+    {
+        std::string result{input};
+        std::ranges::transform(result, result.begin(), [](unsigned char value) {
+            return static_cast<char>(std::tolower(value));
+        });
+        return result;
+    }
+
+    auto to_upper_ascii(std::string_view input) -> std::string
+    {
+        std::string result{input};
+        std::ranges::transform(result, result.begin(), [](unsigned char value) {
+            return static_cast<char>(std::toupper(value));
+        });
+        return result;
+    }
+
+    auto split_hotkey_chord(std::string_view chord) -> std::vector<std::string>
+    {
+        std::vector<std::string> tokens{};
+        std::string current{};
+        std::stringstream stream{std::string{chord}};
+        while (std::getline(stream, current, '+'))
+        {
+            auto token = trim(current);
+            if (!token.empty())
+            {
+                tokens.emplace_back(std::move(token));
+            }
+        }
+        return tokens;
+    }
+
+    auto parse_function_key(std::string_view lower_key_name, RC::Input::Key& key) -> bool
+    {
+        if (lower_key_name.size() < 2 || lower_key_name.front() != 'f')
+        {
+            return false;
+        }
+
+        auto index = 0;
+        for (const auto value : lower_key_name.substr(1))
+        {
+            if (!std::isdigit(static_cast<unsigned char>(value)))
+            {
+                return false;
+            }
+            index = (index * 10) + (value - '0');
+        }
+
+        if (index < 1 || index > 24)
+        {
+            return false;
+        }
+
+        key = static_cast<RC::Input::Key>(static_cast<int>(RC::Input::Key::F1) + index - 1);
+        return true;
+    }
+
+    auto parse_hotkey_key_name(std::string_view key_name, RC::Input::Key& key) -> bool
+    {
+        const auto lower = to_lower_ascii(key_name);
+        if (lower.size() == 1)
+        {
+            const auto value = static_cast<unsigned char>(lower.front());
+            if (value >= 'a' && value <= 'z')
+            {
+                key = static_cast<RC::Input::Key>(std::toupper(value));
+                return true;
+            }
+            if (value >= '0' && value <= '9')
+            {
+                key = static_cast<RC::Input::Key>(value);
+                return true;
+            }
+        }
+
+        if (parse_function_key(lower, key))
+        {
+            return true;
+        }
+
+        static const std::unordered_map<std::string_view, RC::Input::Key> kNamedKeys{
+            {"zero", RC::Input::Key::ZERO},
+            {"one", RC::Input::Key::ONE},
+            {"two", RC::Input::Key::TWO},
+            {"three", RC::Input::Key::THREE},
+            {"four", RC::Input::Key::FOUR},
+            {"five", RC::Input::Key::FIVE},
+            {"six", RC::Input::Key::SIX},
+            {"seven", RC::Input::Key::SEVEN},
+            {"eight", RC::Input::Key::EIGHT},
+            {"nine", RC::Input::Key::NINE},
+            {"num_zero", RC::Input::Key::NUM_ZERO},
+            {"num_one", RC::Input::Key::NUM_ONE},
+            {"num_two", RC::Input::Key::NUM_TWO},
+            {"num_three", RC::Input::Key::NUM_THREE},
+            {"num_four", RC::Input::Key::NUM_FOUR},
+            {"num_five", RC::Input::Key::NUM_FIVE},
+            {"num_six", RC::Input::Key::NUM_SIX},
+            {"num_seven", RC::Input::Key::NUM_SEVEN},
+            {"num_eight", RC::Input::Key::NUM_EIGHT},
+            {"num_nine", RC::Input::Key::NUM_NINE},
+            {"numpad0", RC::Input::Key::NUM_ZERO},
+            {"numpad1", RC::Input::Key::NUM_ONE},
+            {"numpad2", RC::Input::Key::NUM_TWO},
+            {"numpad3", RC::Input::Key::NUM_THREE},
+            {"numpad4", RC::Input::Key::NUM_FOUR},
+            {"numpad5", RC::Input::Key::NUM_FIVE},
+            {"numpad6", RC::Input::Key::NUM_SIX},
+            {"numpad7", RC::Input::Key::NUM_SEVEN},
+            {"numpad8", RC::Input::Key::NUM_EIGHT},
+            {"numpad9", RC::Input::Key::NUM_NINE},
+            {"escape", RC::Input::Key::ESCAPE},
+            {"esc", RC::Input::Key::ESCAPE},
+            {"space", RC::Input::Key::SPACE},
+            {"tab", RC::Input::Key::TAB},
+            {"return", RC::Input::Key::RETURN},
+            {"enter", RC::Input::Key::RETURN},
+            {"backspace", RC::Input::Key::BACKSPACE},
+            {"page_up", RC::Input::Key::PAGE_UP},
+            {"page_down", RC::Input::Key::PAGE_DOWN},
+            {"home", RC::Input::Key::HOME},
+            {"end", RC::Input::Key::END},
+            {"left_arrow", RC::Input::Key::LEFT_ARROW},
+            {"up_arrow", RC::Input::Key::UP_ARROW},
+            {"right_arrow", RC::Input::Key::RIGHT_ARROW},
+            {"down_arrow", RC::Input::Key::DOWN_ARROW},
+            {"ins", RC::Input::Key::INS},
+            {"insert", RC::Input::Key::INS},
+            {"del", RC::Input::Key::DEL},
+            {"delete", RC::Input::Key::DEL},
+            {"num_lock", RC::Input::Key::NUM_LOCK},
+            {"scroll_lock", RC::Input::Key::SCROLL_LOCK},
+            {"multiply", RC::Input::Key::MULTIPLY},
+            {"add", RC::Input::Key::ADD},
+            {"subtract", RC::Input::Key::SUBTRACT},
+            {"decimal", RC::Input::Key::DECIMAL},
+            {"divide", RC::Input::Key::DIVIDE},
+        };
+
+        if (const auto found = kNamedKeys.find(lower); found != kNamedKeys.end())
+        {
+            key = found->second;
+            return true;
+        }
+
+        return false;
+    }
+
+    auto get_this_module_path() -> std::filesystem::path
+    {
+        HMODULE module{};
+        const auto flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+        if (!::GetModuleHandleExW(flags, reinterpret_cast<LPCWSTR>(&get_this_module_path), &module) || !module)
+        {
+            return {};
+        }
+
+        std::wstring buffer(32768, L'\0');
+        const auto length = ::GetModuleFileNameW(module, buffer.data(), static_cast<DWORD>(buffer.size()));
+        if (length == 0 || length >= buffer.size())
+        {
+            return {};
+        }
+
+        buffer.resize(length);
+        return std::filesystem::path{buffer};
+    }
+
+    auto get_config_path() -> std::filesystem::path
+    {
+        const auto module_path = get_this_module_path();
+        if (module_path.empty())
+        {
+            return std::filesystem::path{"config.ini"};
+        }
+
+        const auto dlls_directory = module_path.parent_path();
+        const auto directory_name = to_lower_ascii(dlls_directory.filename().string());
+        const auto mod_directory = directory_name == "dlls" ? dlls_directory.parent_path() : dlls_directory;
+        return mod_directory / "config.ini";
+    }
+
+    auto write_default_config_if_missing(const std::filesystem::path& config_path) -> void
+    {
+        std::error_code error{};
+        if (std::filesystem::exists(config_path, error))
+        {
+            return;
+        }
+
+        if (!config_path.parent_path().empty())
+        {
+            std::filesystem::create_directories(config_path.parent_path(), error);
+        }
+        std::ofstream file{config_path, std::ios::binary};
+        if (!file)
+        {
+            Output::send<LogLevel::Warning>(
+                STR("[AbioticThirdPersonCpp] [HOTKEY-CONFIG] failed to create default config at {}\n"),
+                config_path.wstring());
+            return;
+        }
+
+        file << kDefaultConfigText;
+        Output::send<LogLevel::Warning>(
+            STR("[AbioticThirdPersonCpp] [HOTKEY-CONFIG] wrote default config to {}\n"),
+            config_path.wstring());
+    }
+
+    auto read_hotkey_config() -> std::unordered_map<std::string, std::string>
+    {
+        std::unordered_map<std::string, std::string> values{};
+        const auto config_path = get_config_path();
+        write_default_config_if_missing(config_path);
+
+        std::ifstream file{config_path, std::ios::binary};
+        if (!file)
+        {
+            Output::send<LogLevel::Warning>(
+                STR("[AbioticThirdPersonCpp] [HOTKEY-CONFIG] failed to read config at {}; using defaults.\n"),
+                config_path.wstring());
+            return values;
+        }
+
+        auto in_hotkeys_section = false;
+        std::string line{};
+        auto line_number = 0;
+        while (std::getline(file, line))
+        {
+            ++line_number;
+            if (line_number == 1 && line.size() >= 3 &&
+                static_cast<unsigned char>(line[0]) == 0xEF &&
+                static_cast<unsigned char>(line[1]) == 0xBB &&
+                static_cast<unsigned char>(line[2]) == 0xBF)
+            {
+                line.erase(0, 3);
+            }
+
+            auto stripped = trim(line);
+            if (stripped.empty() || stripped[0] == '#' || stripped[0] == ';')
+            {
+                continue;
+            }
+
+            if (stripped.front() == '[' && stripped.back() == ']')
+            {
+                const auto section_name = to_lower_ascii(trim(std::string_view{stripped}.substr(1, stripped.size() - 2)));
+                in_hotkeys_section = section_name == "hotkeys";
+                continue;
+            }
+
+            if (!in_hotkeys_section)
+            {
+                continue;
+            }
+
+            const auto equals = stripped.find('=');
+            if (equals == std::string::npos)
+            {
+                Output::send<LogLevel::Warning>(
+                    STR("[AbioticThirdPersonCpp] [HOTKEY-CONFIG] ignored malformed line {}: {}\n"),
+                    line_number,
+                    RC::to_wstring(stripped));
+                continue;
+            }
+
+            auto name = trim(std::string_view{stripped}.substr(0, equals));
+            auto value = trim(std::string_view{stripped}.substr(equals + 1));
+            if (!name.empty() && !value.empty())
+            {
+                values[name] = value;
+            }
+        }
+
+        Output::send<LogLevel::Warning>(
+            STR("[AbioticThirdPersonCpp] [HOTKEY-CONFIG] loaded {} value(s) from {}\n"),
+            values.size(),
+            config_path.wstring());
+        return values;
+    }
+
+    auto parse_hotkey_chord(std::string_view chord) -> HotkeyParseResult
+    {
+        auto tokens = split_hotkey_chord(chord);
+        if (tokens.empty())
+        {
+            return {false, {}, "empty hotkey"};
+        }
+
+        HotkeyBinding binding{};
+        auto modifier_count = 0U;
+        auto has_ctrl = false;
+        auto has_alt = false;
+        auto has_shift = false;
+        std::optional<std::string> key_token{};
+
+        auto add_modifier = [&](RC::Input::ModifierKey key, bool& already_present) -> bool {
+            if (already_present)
+            {
+                return true;
+            }
+
+            if (modifier_count >= binding.modifiers.size())
+            {
+                return false;
+            }
+
+            binding.modifiers[modifier_count++] = key;
+            already_present = true;
+            binding.has_modifiers = true;
+            return true;
+        };
+
+        for (const auto& token : tokens)
+        {
+            const auto lower = to_lower_ascii(token);
+            if (lower == "ctrl" || lower == "control")
+            {
+                if (!add_modifier(RC::Input::ModifierKey::CONTROL, has_ctrl))
+                {
+                    return {false, {}, "too many modifiers"};
+                }
+            }
+            else if (lower == "alt")
+            {
+                if (!add_modifier(RC::Input::ModifierKey::ALT, has_alt))
+                {
+                    return {false, {}, "too many modifiers"};
+                }
+            }
+            else if (lower == "shift")
+            {
+                if (!add_modifier(RC::Input::ModifierKey::SHIFT, has_shift))
+                {
+                    return {false, {}, "too many modifiers"};
+                }
+            }
+            else
+            {
+                if (key_token.has_value())
+                {
+                    return {false, {}, "multiple main keys"};
+                }
+                key_token = token;
+            }
+        }
+
+        if (!key_token.has_value())
+        {
+            return {false, {}, "missing main key"};
+        }
+
+        if (!parse_hotkey_key_name(*key_token, binding.key))
+        {
+            return {false, {}, std::format("unknown key '{}'", *key_token)};
+        }
+
+        std::vector<std::string> display_parts{};
+        if (has_ctrl)
+        {
+            display_parts.emplace_back("Ctrl");
+        }
+        if (has_alt)
+        {
+            display_parts.emplace_back("Alt");
+        }
+        if (has_shift)
+        {
+            display_parts.emplace_back("Shift");
+        }
+        display_parts.emplace_back(to_upper_ascii(*key_token));
+
+        std::string display{};
+        for (const auto& part : display_parts)
+        {
+            if (!display.empty())
+            {
+                display += "+";
+            }
+            display += part;
+        }
+        binding.display = display;
+
+        return {true, binding, {}};
+    }
+
+    auto canonical_hotkey_id(const HotkeyBinding& binding) -> std::string
+    {
+        const auto modifier_bits = RC::Input::ModifierKeys(binding.modifiers).keys;
+        return std::format("{}:{}", static_cast<unsigned>(binding.key), modifier_bits);
+    }
+
+    auto warn_known_external_hotkey_conflicts(std::string_view action_name, const HotkeyBinding& binding) -> void
+    {
+        const auto modifiers = RC::Input::ModifierKeys(binding.modifiers);
+        if (binding.key == RC::Input::Key::NUM_NINE && (modifiers & RC::Input::ModifierKey::CONTROL))
+        {
+            Output::send<LogLevel::Warning>(
+                STR("[AbioticThirdPersonCpp] [HOTKEY-CONFIG] warning: {} -> {} may conflict with UE4SS Ctrl+Num_Nine UHT header dump. Use another reset key if the game starts generating headers or crashes on exit.\n"),
+                RC::to_wstring(action_name),
+                RC::to_wstring(binding.display));
+        }
+    }
 
     auto copy_vector(FVector& destination, const FVector& source) -> void
     {
@@ -257,7 +755,7 @@ namespace RC::AbioticThirdPersonCpp
     AbioticThirdPersonCpp::AbioticThirdPersonCpp()
     {
         ModName = STR("AbioticThirdPersonCpp");
-        ModVersion = STR("0.10.2");
+        ModVersion = STR("0.10.4");
         ModAuthors = STR("OpenAI");
         ModDescription = STR("UE4SS C++ third-person camera toggle with fixed yaw facing offset and movement compensation for Abiotic Factor.");
         m_native_detours.set_third_person_enabled(false);
@@ -269,7 +767,7 @@ namespace RC::AbioticThirdPersonCpp
     auto AbioticThirdPersonCpp::on_unreal_init() -> void
     {
         Output::send<LogLevel::Warning>(
-            STR("[AbioticThirdPersonCpp] Unreal initialized. Release path: camera=100 rel=(0,30,40), F9 camera toggle with auto-decouple, Ctrl/Alt+F5 fixed yaw, Ctrl/Alt+F6/F7/F8 camera tuning, Ctrl+Alt+F9 full reset.\n"));
+            STR("[AbioticThirdPersonCpp] Unreal initialized. Release path: camera=100 rel=(0,30,40), configurable hotkeys loaded from config.ini.\n"));
         register_hotkeys();
 
         Hook::RegisterEngineTickPostCallback([this](UEngine*, float) {
@@ -363,137 +861,210 @@ namespace RC::AbioticThirdPersonCpp
 
     auto AbioticThirdPersonCpp::register_hotkeys() -> void
     {
-        register_keydown_event(Key::F9, [this]() {
+        const auto config_values = read_hotkey_config();
+        std::unordered_set<std::string> registered_hotkeys{};
+
+        auto default_for_action = [](std::string_view action_name) -> std::string_view {
+            for (const auto& [name, chord] : kDefaultHotkeys)
+            {
+                if (name == action_name)
+                {
+                    return chord;
+                }
+            }
+            return {};
+        };
+
+        auto register_configured_hotkey =
+            [this, &config_values, &registered_hotkeys, &default_for_action](
+                std::string_view action_name,
+                const EventCallbackCallable& callback) {
+                const auto default_chord = default_for_action(action_name);
+                auto chord = std::string{default_chord};
+                auto used_default = true;
+
+                if (const auto configured = config_values.find(std::string{action_name}); configured != config_values.end())
+                {
+                    chord = configured->second;
+                    used_default = false;
+                }
+
+                auto parsed = parse_hotkey_chord(chord);
+                if (!parsed.success && !used_default)
+                {
+                    Output::send<LogLevel::Warning>(
+                        STR("[AbioticThirdPersonCpp] [HOTKEY-CONFIG] invalid {}='{}' ({}); falling back to '{}'.\n"),
+                        RC::to_wstring(action_name),
+                        RC::to_wstring(chord),
+                        RC::to_wstring(parsed.error),
+                        RC::to_wstring(default_chord));
+                    parsed = parse_hotkey_chord(default_chord);
+                }
+
+                if (!parsed.success)
+                {
+                    Output::send<LogLevel::Warning>(
+                        STR("[AbioticThirdPersonCpp] [HOTKEY-CONFIG] failed to register {}: {}\n"),
+                        RC::to_wstring(action_name),
+                        RC::to_wstring(parsed.error));
+                    return;
+                }
+
+                const auto canonical_id = canonical_hotkey_id(parsed.binding);
+                if (registered_hotkeys.contains(canonical_id))
+                {
+                    Output::send<LogLevel::Warning>(
+                        STR("[AbioticThirdPersonCpp] [HOTKEY-CONFIG] duplicate hotkey {} for {}; action not registered.\n"),
+                        RC::to_wstring(parsed.binding.display),
+                        RC::to_wstring(action_name));
+                    return;
+                }
+                registered_hotkeys.insert(canonical_id);
+                warn_known_external_hotkey_conflicts(action_name, parsed.binding);
+
+                if (parsed.binding.has_modifiers)
+                {
+                    register_keydown_event(parsed.binding.key, parsed.binding.modifiers, callback);
+                }
+                else
+                {
+                    register_keydown_event(parsed.binding.key, callback);
+                }
+
+                Output::send<LogLevel::Warning>(
+                    STR("[AbioticThirdPersonCpp] [HOTKEY-CONFIG] registered {} -> {}\n"),
+                    RC::to_wstring(action_name),
+                    RC::to_wstring(parsed.binding.display));
+            };
+
+        register_configured_hotkey("ToggleThirdPerson", [this]() {
             request_toggle();
         });
 
-        register_keydown_event(Key::F9, Handler::ModifierKeyArray{ModifierKey::CONTROL, ModifierKey::ALT}, [this]() {
+        register_configured_hotkey("FullReset", [this]() {
             request_camera_preset_reset();
         });
 
-        register_keydown_event(Key::F6, Handler::ModifierKeyArray{ModifierKey::CONTROL}, [this]() {
+        register_configured_hotkey("CameraDistanceIncrease", [this]() {
             request_target_arm_length_adjust(1);
         });
 
-        register_keydown_event(Key::F6, Handler::ModifierKeyArray{ModifierKey::ALT}, [this]() {
+        register_configured_hotkey("CameraDistanceDecrease", [this]() {
             request_target_arm_length_adjust(-1);
         });
 
-        register_keydown_event(Key::F6, Handler::ModifierKeyArray{ModifierKey::CONTROL, ModifierKey::ALT}, [this]() {
+        register_configured_hotkey("CameraDistanceReset", [this]() {
             request_target_arm_length_reset();
         });
 
-        register_keydown_event(Key::F7, Handler::ModifierKeyArray{ModifierKey::CONTROL}, [this]() {
+        register_configured_hotkey("CameraSideIncrease", [this]() {
             request_camera_y_adjust(1);
         });
 
-        register_keydown_event(Key::F7, Handler::ModifierKeyArray{ModifierKey::ALT}, [this]() {
+        register_configured_hotkey("CameraSideDecrease", [this]() {
             request_camera_y_adjust(-1);
         });
 
-        register_keydown_event(Key::F7, Handler::ModifierKeyArray{ModifierKey::CONTROL, ModifierKey::ALT}, [this]() {
+        register_configured_hotkey("CameraSideReset", [this]() {
             request_camera_y_reset();
         });
 
-        register_keydown_event(Key::F8, Handler::ModifierKeyArray{ModifierKey::CONTROL}, [this]() {
+        register_configured_hotkey("CameraHeightIncrease", [this]() {
             request_camera_z_adjust(1);
         });
 
-        register_keydown_event(Key::F8, Handler::ModifierKeyArray{ModifierKey::ALT}, [this]() {
+        register_configured_hotkey("CameraHeightDecrease", [this]() {
             request_camera_z_adjust(-1);
         });
 
-        register_keydown_event(Key::F8, Handler::ModifierKeyArray{ModifierKey::CONTROL, ModifierKey::ALT}, [this]() {
+        register_configured_hotkey("CameraHeightReset", [this]() {
             request_camera_z_reset();
         });
 
-        register_keydown_event(Key::F5, Handler::ModifierKeyArray{ModifierKey::CONTROL}, [this]() {
+        register_configured_hotkey("FixedYawIncrease", [this]() {
             request_fixed_yaw_offset_adjust(1);
         });
 
-        register_keydown_event(Key::F5, Handler::ModifierKeyArray{ModifierKey::ALT}, [this]() {
+        register_configured_hotkey("FixedYawDecrease", [this]() {
             request_fixed_yaw_offset_adjust(-1);
         });
 
-        register_keydown_event(Key::F5, Handler::ModifierKeyArray{ModifierKey::CONTROL, ModifierKey::ALT}, [this]() {
+        register_configured_hotkey("FixedYawReset", [this]() {
             request_fixed_yaw_offset_reset();
         });
-
-        Output::send<LogLevel::Warning>(
-            STR("[AbioticThirdPersonCpp] Registered F9 toggle, Ctrl+Alt+F9 full reset, Ctrl/Alt+F6 arm, Ctrl/Alt+F7 side, Ctrl/Alt+F8 height, Ctrl/Alt+F5 fixed yaw, Ctrl+Alt+F5/F6/F7/F8 resets.\n"));
     }
 
     auto AbioticThirdPersonCpp::request_toggle() -> void
     {
         m_pending_camera_toggle_count.fetch_add(1);
-        Output::send<LogLevel::Warning>(STR("[AbioticThirdPersonCpp] F9 queued for game thread.\n"));
+        Output::send<LogLevel::Warning>(STR("[AbioticThirdPersonCpp] ToggleThirdPerson queued for game thread.\n"));
     }
 
     auto AbioticThirdPersonCpp::request_target_arm_length_adjust(int steps) -> void
     {
         m_pending_target_arm_length_steps.fetch_add(steps);
         Output::send<LogLevel::Warning>(
-            STR("[AbioticThirdPersonCpp] {}+F6 TargetArmLength adjust queued for game thread.\n"),
-            steps >= 0 ? STR("Ctrl") : STR("Alt"));
+            STR("[AbioticThirdPersonCpp] CameraDistance{} queued for game thread.\n"),
+            steps >= 0 ? STR("Increase") : STR("Decrease"));
     }
 
     auto AbioticThirdPersonCpp::request_camera_y_adjust(int steps) -> void
     {
         m_pending_camera_y_steps.fetch_add(steps);
         Output::send<LogLevel::Warning>(
-            STR("[AbioticThirdPersonCpp] {}+F7 camera Y adjust queued for game thread.\n"),
-            steps >= 0 ? STR("Ctrl") : STR("Alt"));
+            STR("[AbioticThirdPersonCpp] CameraSide{} queued for game thread.\n"),
+            steps >= 0 ? STR("Increase") : STR("Decrease"));
     }
 
     auto AbioticThirdPersonCpp::request_camera_z_adjust(int steps) -> void
     {
         m_pending_camera_z_steps.fetch_add(steps);
         Output::send<LogLevel::Warning>(
-            STR("[AbioticThirdPersonCpp] {}+F8 camera Z adjust queued for game thread.\n"),
-            steps >= 0 ? STR("Ctrl") : STR("Alt"));
+            STR("[AbioticThirdPersonCpp] CameraHeight{} queued for game thread.\n"),
+            steps >= 0 ? STR("Increase") : STR("Decrease"));
     }
 
     auto AbioticThirdPersonCpp::request_camera_preset_reset() -> void
     {
         m_pending_camera_preset_reset_count.fetch_add(1);
         Output::send<LogLevel::Warning>(
-            STR("[AbioticThirdPersonCpp] Ctrl+Alt+F9 full preset reset queued for game thread.\n"));
+            STR("[AbioticThirdPersonCpp] FullReset queued for game thread.\n"));
     }
 
     auto AbioticThirdPersonCpp::request_target_arm_length_reset() -> void
     {
         m_pending_target_arm_length_reset_count.fetch_add(1);
         Output::send<LogLevel::Warning>(
-            STR("[AbioticThirdPersonCpp] Ctrl+Alt+F6 TargetArmLength reset queued for game thread.\n"));
+            STR("[AbioticThirdPersonCpp] CameraDistanceReset queued for game thread.\n"));
     }
 
     auto AbioticThirdPersonCpp::request_camera_y_reset() -> void
     {
         m_pending_camera_y_reset_count.fetch_add(1);
         Output::send<LogLevel::Warning>(
-            STR("[AbioticThirdPersonCpp] Ctrl+Alt+F7 camera Y reset queued for game thread.\n"));
+            STR("[AbioticThirdPersonCpp] CameraSideReset queued for game thread.\n"));
     }
 
     auto AbioticThirdPersonCpp::request_camera_z_reset() -> void
     {
         m_pending_camera_z_reset_count.fetch_add(1);
         Output::send<LogLevel::Warning>(
-            STR("[AbioticThirdPersonCpp] Ctrl+Alt+F8 camera Z reset queued for game thread.\n"));
+            STR("[AbioticThirdPersonCpp] CameraHeightReset queued for game thread.\n"));
     }
 
     auto AbioticThirdPersonCpp::request_fixed_yaw_offset_adjust(int steps) -> void
     {
         m_pending_fixed_yaw_offset_steps.fetch_add(steps);
         Output::send<LogLevel::Warning>(
-            STR("[AbioticThirdPersonCpp] {}+F5 fixed yaw adjust queued for game thread.\n"),
-            steps >= 0 ? STR("Ctrl") : STR("Alt"));
+            STR("[AbioticThirdPersonCpp] FixedYaw{} queued for game thread.\n"),
+            steps >= 0 ? STR("Increase") : STR("Decrease"));
     }
 
     auto AbioticThirdPersonCpp::request_fixed_yaw_offset_reset() -> void
     {
         m_pending_fixed_yaw_offset_reset_count.fetch_add(1);
         Output::send<LogLevel::Warning>(
-            STR("[AbioticThirdPersonCpp] Ctrl+Alt+F5 fixed yaw reset queued for game thread.\n"));
+            STR("[AbioticThirdPersonCpp] FixedYawReset queued for game thread.\n"));
     }
 
     auto AbioticThirdPersonCpp::on_toggle_requested() -> void
