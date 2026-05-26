@@ -47,7 +47,7 @@ CameraHeightReset = Ctrl+Alt+F8
 
 按键写法不区分大小写，`Ctrl+Alt+F8`、`ctrl+alt+f8`、`Alt+Ctrl+F8` 都可以。支持的修饰键是 `Ctrl` / `Control`、`Alt`、`Shift`。
 
-小键盘写法是 `Num_Zero` 到 `Num_Nine`，例如 `ToggleThirdPerson = Num_Nine`。主键盘数字 9 和小键盘 9 不是同一个键；主键盘 9 写 `Nine`，小键盘 9 写 `Num_Nine`。
+小键盘安全推荐只用 `Num_Zero` 到 `Num_Five`，例如 `ToggleThirdPerson = Num_Zero`。`Num_Six` 到 `Num_Nine` 语法上能识别，但不要和 `Ctrl` 组合；`Ctrl+Num_Six` 到 `Ctrl+Num_Nine` 属于 UE4SS 保留快捷键，会被 DLL 拒绝。主键盘数字 9 和小键盘 9 不是同一个键；主键盘 9 写 `Nine`，小键盘 9 写 `Num_Nine`。
 
 不要使用 UE4SS 自带保留快捷键：`Ctrl+R`、`Ctrl+O`、`Ctrl+J`、`Ctrl+H`、`Ctrl+Y`、`Ctrl+Num_Six`、`Ctrl+Num_Seven`、`Ctrl+Num_Eight`、`Ctrl+Num_Nine`、`F10`、`Tilde` / `OEM_Three`。这些键分别可能被 UE4SS hot reload、GUI console、dump/header 工具、profiler 构建和控制台占用；误触 dump/header 相关键可能开始大量导出文件，导致卡顿或退出崩溃。DLL 会直接拒绝这些保留组合，并让对应配置项回退到默认按键。
 
