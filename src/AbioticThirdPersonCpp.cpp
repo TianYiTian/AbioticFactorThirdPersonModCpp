@@ -94,7 +94,7 @@ namespace
 # Supported modifiers: Ctrl, Control, Alt, Shift
 # Examples: F9, Ctrl+F6, Ctrl+Alt+F8
 # Numpad keys use Num_Zero through Num_Nine.
-# Avoid Ctrl+Num_Nine and Ctrl+Alt+Num_Nine because UE4SS may use Ctrl+Num_Nine for UHT header dumping.
+# Reserved: Ctrl+Num_Six/Seven/Eight/Nine are used by UE4SS Keybinds dump tools and will be rejected.
 
 [Hotkeys]
 ToggleThirdPerson = F9
@@ -529,15 +529,23 @@ CameraHeightReset = Ctrl+Alt+F8
         return std::format("{}:{}", static_cast<unsigned>(binding.key), modifier_bits);
     }
 
-    auto warn_known_external_hotkey_conflicts(std::string_view action_name, const HotkeyBinding& binding) -> void
+    auto is_ue4ss_keybinds_dump_hotkey(const HotkeyBinding& binding) -> bool
     {
         const auto modifiers = RC::Input::ModifierKeys(binding.modifiers);
-        if (binding.key == RC::Input::Key::NUM_NINE && (modifiers & RC::Input::ModifierKey::CONTROL))
+        if (!(modifiers & RC::Input::ModifierKey::CONTROL))
         {
-            Output::send<LogLevel::Warning>(
-                STR("[AbioticThirdPersonCpp] [HOTKEY-CONFIG] warning: {} -> {} may conflict with UE4SS Ctrl+Num_Nine UHT header dump. Use another reset key if the game starts generating headers or crashes on exit.\n"),
-                RC::to_wstring(action_name),
-                RC::to_wstring(binding.display));
+            return false;
+        }
+
+        switch (binding.key)
+        {
+        case RC::Input::Key::NUM_SIX:
+        case RC::Input::Key::NUM_SEVEN:
+        case RC::Input::Key::NUM_EIGHT:
+        case RC::Input::Key::NUM_NINE:
+            return true;
+        default:
+            return false;
         }
     }
 
@@ -899,6 +907,7 @@ namespace RC::AbioticThirdPersonCpp
                         RC::to_wstring(parsed.error),
                         RC::to_wstring(default_chord));
                     parsed = parse_hotkey_chord(default_chord);
+                    used_default = true;
                 }
 
                 if (!parsed.success)
@@ -908,6 +917,29 @@ namespace RC::AbioticThirdPersonCpp
                         RC::to_wstring(action_name),
                         RC::to_wstring(parsed.error));
                     return;
+                }
+
+                if (is_ue4ss_keybinds_dump_hotkey(parsed.binding))
+                {
+                    if (!used_default)
+                    {
+                        Output::send<LogLevel::Warning>(
+                            STR("[AbioticThirdPersonCpp] [HOTKEY-CONFIG] {} -> {} is reserved by UE4SS Keybinds dump tools; falling back to '{}'.\n"),
+                            RC::to_wstring(action_name),
+                            RC::to_wstring(parsed.binding.display),
+                            RC::to_wstring(default_chord));
+                        parsed = parse_hotkey_chord(default_chord);
+                        used_default = true;
+                    }
+
+                    if (!parsed.success || is_ue4ss_keybinds_dump_hotkey(parsed.binding))
+                    {
+                        Output::send<LogLevel::Warning>(
+                            STR("[AbioticThirdPersonCpp] [HOTKEY-CONFIG] skipped {} because {} is reserved by UE4SS Keybinds dump tools.\n"),
+                            RC::to_wstring(action_name),
+                            RC::to_wstring(parsed.binding.display));
+                        return;
+                    }
                 }
 
                 const auto canonical_id = canonical_hotkey_id(parsed.binding);
@@ -920,7 +952,6 @@ namespace RC::AbioticThirdPersonCpp
                     return;
                 }
                 registered_hotkeys.insert(canonical_id);
-                warn_known_external_hotkey_conflicts(action_name, parsed.binding);
 
                 if (parsed.binding.has_modifiers)
                 {
