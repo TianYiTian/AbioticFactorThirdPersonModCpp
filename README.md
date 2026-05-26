@@ -49,7 +49,7 @@ CameraHeightReset = Ctrl+Alt+F8
 
 小键盘写法是 `Num_Zero` 到 `Num_Nine`，例如 `ToggleThirdPerson = Num_Nine`。主键盘数字 9 和小键盘 9 不是同一个键；主键盘 9 写 `Nine`，小键盘 9 写 `Num_Nine`。
 
-不要使用 `Ctrl+Num_Six`、`Ctrl+Num_Seven`、`Ctrl+Num_Eight`、`Ctrl+Num_Nine`，也不要给这些小键盘数字再叠加 `Alt` 或 `Shift`。UE4SS 自带 `Keybinds` mod 会把这些组合用于 USMAP、Actor、Static Mesh 和 UHT dump 工具，误触后可能开始大量导出文件，导致卡顿或退出崩溃。DLL 会直接拒绝这些保留组合，并让对应配置项回退到默认按键。
+不要使用 UE4SS 自带保留快捷键：`Ctrl+R`、`Ctrl+O`、`Ctrl+J`、`Ctrl+H`、`Ctrl+Y`、`Ctrl+Num_Six`、`Ctrl+Num_Seven`、`Ctrl+Num_Eight`、`Ctrl+Num_Nine`、`F10`、`Tilde` / `OEM_Three`。这些键分别可能被 UE4SS hot reload、GUI console、dump/header 工具、profiler 构建和控制台占用；误触 dump/header 相关键可能开始大量导出文件，导致卡顿或退出崩溃。DLL 会直接拒绝这些保留组合，并让对应配置项回退到默认按键。
 
 如果某个配置项写错，mod 会在日志里提示，并让这一项回退到默认按键。不要把两个功能设置成同一个快捷键，否则后面的重复项不会注册。
 

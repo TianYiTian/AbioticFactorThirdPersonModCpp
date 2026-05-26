@@ -94,7 +94,8 @@ namespace
 # Supported modifiers: Ctrl, Control, Alt, Shift
 # Examples: F9, Ctrl+F6, Ctrl+Alt+F8
 # Numpad keys use Num_Zero through Num_Nine.
-# Reserved: Ctrl+Num_Six/Seven/Eight/Nine are used by UE4SS Keybinds dump tools and will be rejected.
+# Reserved by UE4SS built-ins and rejected: Ctrl+R, Ctrl+O, Ctrl+J, Ctrl+H,
+# Ctrl+Y, Ctrl+Num_Six/Seven/Eight/Nine, F10, Tilde/OEM_Three.
 
 [Hotkeys]
 ToggleThirdPerson = F9
@@ -269,6 +270,10 @@ CameraHeightReset = Ctrl+Alt+F8
             {"delete", RC::Input::Key::DEL},
             {"num_lock", RC::Input::Key::NUM_LOCK},
             {"scroll_lock", RC::Input::Key::SCROLL_LOCK},
+            {"oem_three", RC::Input::Key::OEM_THREE},
+            {"tilde", RC::Input::Key::OEM_THREE},
+            {"grave", RC::Input::Key::OEM_THREE},
+            {"backtick", RC::Input::Key::OEM_THREE},
             {"multiply", RC::Input::Key::MULTIPLY},
             {"add", RC::Input::Key::ADD},
             {"subtract", RC::Input::Key::SUBTRACT},
@@ -529,8 +534,13 @@ CameraHeightReset = Ctrl+Alt+F8
         return std::format("{}:{}", static_cast<unsigned>(binding.key), modifier_bits);
     }
 
-    auto is_ue4ss_keybinds_dump_hotkey(const HotkeyBinding& binding) -> bool
+    auto is_ue4ss_reserved_hotkey(const HotkeyBinding& binding) -> bool
     {
+        if (binding.key == RC::Input::Key::F10 || binding.key == RC::Input::Key::OEM_THREE)
+        {
+            return true;
+        }
+
         const auto modifiers = RC::Input::ModifierKeys(binding.modifiers);
         if (!(modifiers & RC::Input::ModifierKey::CONTROL))
         {
@@ -539,6 +549,11 @@ CameraHeightReset = Ctrl+Alt+F8
 
         switch (binding.key)
         {
+        case RC::Input::Key::H:
+        case RC::Input::Key::J:
+        case RC::Input::Key::O:
+        case RC::Input::Key::R:
+        case RC::Input::Key::Y:
         case RC::Input::Key::NUM_SIX:
         case RC::Input::Key::NUM_SEVEN:
         case RC::Input::Key::NUM_EIGHT:
@@ -919,12 +934,12 @@ namespace RC::AbioticThirdPersonCpp
                     return;
                 }
 
-                if (is_ue4ss_keybinds_dump_hotkey(parsed.binding))
+                if (is_ue4ss_reserved_hotkey(parsed.binding))
                 {
                     if (!used_default)
                     {
                         Output::send<LogLevel::Warning>(
-                            STR("[AbioticThirdPersonCpp] [HOTKEY-CONFIG] {} -> {} is reserved by UE4SS Keybinds dump tools; falling back to '{}'.\n"),
+                            STR("[AbioticThirdPersonCpp] [HOTKEY-CONFIG] {} -> {} is reserved by UE4SS built-in hotkeys; falling back to '{}'.\n"),
                             RC::to_wstring(action_name),
                             RC::to_wstring(parsed.binding.display),
                             RC::to_wstring(default_chord));
@@ -932,10 +947,10 @@ namespace RC::AbioticThirdPersonCpp
                         used_default = true;
                     }
 
-                    if (!parsed.success || is_ue4ss_keybinds_dump_hotkey(parsed.binding))
+                    if (!parsed.success || is_ue4ss_reserved_hotkey(parsed.binding))
                     {
                         Output::send<LogLevel::Warning>(
-                            STR("[AbioticThirdPersonCpp] [HOTKEY-CONFIG] skipped {} because {} is reserved by UE4SS Keybinds dump tools.\n"),
+                            STR("[AbioticThirdPersonCpp] [HOTKEY-CONFIG] skipped {} because {} is reserved by UE4SS built-in hotkeys.\n"),
                             RC::to_wstring(action_name),
                             RC::to_wstring(parsed.binding.display));
                         return;
