@@ -1,0 +1,10 @@
+/.vs/
+/build/
+/cmake-build-*/
+*.dll
+*.exp
+*.ilk
+*.lib
+*.obj
+*.pdb
+*.vcxproj.user
