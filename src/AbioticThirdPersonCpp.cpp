@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstddef>
 #include <cstdint>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <format>
@@ -72,6 +74,14 @@ namespace
         std::string error{};
     };
 
+    struct CameraConfigValues
+    {
+        std::optional<float> camera_distance{};
+        std::optional<double> side_offset{};
+        std::optional<double> camera_height{};
+        std::optional<double> fixed_yaw_offset{};
+    };
+
     const std::array<std::pair<std::string_view, std::string_view>, 14> kDefaultHotkeys{{
         {"ToggleThirdPerson", "F9"},
         {"FullReset", "Ctrl+Alt+F9"},
@@ -116,6 +126,12 @@ CameraSideReset = Ctrl+Alt+F7
 CameraHeightIncrease = Ctrl+F8
 CameraHeightDecrease = Alt+F8
 CameraHeightReset = Ctrl+Alt+F8
+
+[Camera]
+CameraDistance = 100
+SideOffset = 30
+CameraHeight = 40
+FixedYawOffset = 0
 )";
 
     auto trim(std::string_view input) -> std::string
@@ -142,6 +158,84 @@ CameraHeightReset = Ctrl+Alt+F8
             return static_cast<char>(std::tolower(value));
         });
         return result;
+    }
+
+    auto normalize_config_key(std::string_view input) -> std::string
+    {
+        auto result = to_lower_ascii(trim(input));
+        std::erase_if(result, [](char value) {
+            return value == '_' || value == '-' || std::isspace(static_cast<unsigned char>(value));
+        });
+        return result;
+    }
+
+    auto parse_ini_section_name(std::string_view stripped) -> std::optional<std::string>
+    {
+        if (stripped.size() < 2 || stripped.front() != '[' || stripped.back() != ']')
+        {
+            return std::nullopt;
+        }
+
+        return to_lower_ascii(trim(stripped.substr(1, stripped.size() - 2)));
+    }
+
+    auto strip_utf8_bom_if_present(std::string& line, int line_number) -> void
+    {
+        if (line_number == 1 && line.size() >= 3 &&
+            static_cast<unsigned char>(line[0]) == 0xEF &&
+            static_cast<unsigned char>(line[1]) == 0xBB &&
+            static_cast<unsigned char>(line[2]) == 0xBF)
+        {
+            line.erase(0, 3);
+        }
+    }
+
+    auto parse_config_number(std::string_view value) -> std::optional<double>
+    {
+        const auto text = trim(value);
+        if (text.empty())
+        {
+            return std::nullopt;
+        }
+
+        try
+        {
+            std::size_t parsed_length = 0;
+            const auto parsed = std::stod(text, &parsed_length);
+            if (!std::isfinite(parsed))
+            {
+                return std::nullopt;
+            }
+
+            if (!trim(std::string_view{text}.substr(parsed_length)).empty())
+            {
+                return std::nullopt;
+            }
+
+            return parsed;
+        }
+        catch (...)
+        {
+            return std::nullopt;
+        }
+    }
+
+    auto format_config_number(double value) -> std::string
+    {
+        auto text = std::format("{:.2f}", value);
+        while (text.size() > 1 && text.back() == '0')
+        {
+            text.pop_back();
+        }
+        if (!text.empty() && text.back() == '.')
+        {
+            text.pop_back();
+        }
+        if (text == "-0")
+        {
+            return "0";
+        }
+        return text;
     }
 
     auto to_upper_ascii(std::string_view input) -> std::string
@@ -421,6 +515,242 @@ CameraHeightReset = Ctrl+Alt+F8
             values.size(),
             config_path.wstring());
         return values;
+    }
+
+    auto read_camera_config() -> CameraConfigValues
+    {
+        CameraConfigValues values{};
+        const auto config_path = get_config_path();
+        write_default_config_if_missing(config_path);
+
+        std::ifstream file{config_path, std::ios::binary};
+        if (!file)
+        {
+            Output::send<LogLevel::Warning>(
+                STR("[AbioticThirdPersonCpp] [CAMERA-CONFIG] failed to read config at {}; using defaults.\n"),
+                config_path.wstring());
+            return values;
+        }
+
+        auto in_camera_section = false;
+        std::string line{};
+        auto line_number = 0;
+        while (std::getline(file, line))
+        {
+            ++line_number;
+            strip_utf8_bom_if_present(line, line_number);
+
+            auto stripped = trim(line);
+            if (stripped.empty() || stripped[0] == '#' || stripped[0] == ';')
+            {
+                continue;
+            }
+
+            if (const auto section_name = parse_ini_section_name(stripped))
+            {
+                in_camera_section = *section_name == "camera";
+                continue;
+            }
+
+            if (!in_camera_section)
+            {
+                continue;
+            }
+
+            const auto equals = stripped.find('=');
+            if (equals == std::string::npos)
+            {
+                Output::send<LogLevel::Warning>(
+                    STR("[AbioticThirdPersonCpp] [CAMERA-CONFIG] ignored malformed line {}: {}\n"),
+                    line_number,
+                    RC::to_wstring(stripped));
+                continue;
+            }
+
+            const auto name = normalize_config_key(std::string_view{stripped}.substr(0, equals));
+            const auto raw_value = trim(std::string_view{stripped}.substr(equals + 1));
+            const auto parsed = parse_config_number(raw_value);
+            if (!parsed)
+            {
+                Output::send<LogLevel::Warning>(
+                    STR("[AbioticThirdPersonCpp] [CAMERA-CONFIG] ignored invalid {}='{}' on line {}.\n"),
+                    RC::to_wstring(name),
+                    RC::to_wstring(raw_value),
+                    line_number);
+                continue;
+            }
+
+            if (name == "cameradistance" || name == "targetarmlength" || name == "distance")
+            {
+                values.camera_distance = static_cast<float>(*parsed < kMinTargetArmLength ? kMinTargetArmLength : *parsed);
+            }
+            else if (name == "sideoffset" || name == "cameraside" || name == "camerarelativey")
+            {
+                values.side_offset = *parsed;
+            }
+            else if (name == "cameraheight" || name == "height" || name == "camerarelativez")
+            {
+                values.camera_height = *parsed;
+            }
+            else if (name == "fixedyawoffset" || name == "fixedyaw" || name == "yawoffset")
+            {
+                values.fixed_yaw_offset = *parsed;
+            }
+        }
+
+        Output::send<LogLevel::Warning>(
+            STR("[AbioticThirdPersonCpp] [CAMERA-CONFIG] loaded cameraDistance={} sideOffset={} cameraHeight={} fixedYawOffset={} from {}\n"),
+            values.camera_distance ? STR("true") : STR("false"),
+            values.side_offset ? STR("true") : STR("false"),
+            values.camera_height ? STR("true") : STR("false"),
+            values.fixed_yaw_offset ? STR("true") : STR("false"),
+            config_path.wstring());
+        return values;
+    }
+
+    auto desired_camera_config_entries(
+        float camera_distance,
+        double side_offset,
+        double camera_height,
+        double fixed_yaw_offset) -> std::array<std::pair<std::string, std::string>, 4>
+    {
+        return {{
+            {"CameraDistance", format_config_number(camera_distance)},
+            {"SideOffset", format_config_number(side_offset)},
+            {"CameraHeight", format_config_number(camera_height)},
+            {"FixedYawOffset", format_config_number(fixed_yaw_offset)},
+        }};
+    }
+
+    auto write_camera_config(
+        float camera_distance,
+        double side_offset,
+        double camera_height,
+        double fixed_yaw_offset,
+        const std::wstring& action_label) -> void
+    {
+        const auto config_path = get_config_path();
+        write_default_config_if_missing(config_path);
+
+        std::vector<std::string> lines{};
+        {
+            std::ifstream file{config_path, std::ios::binary};
+            std::string line{};
+            while (std::getline(file, line))
+            {
+                if (!line.empty() && line.back() == '\r')
+                {
+                    line.pop_back();
+                }
+                lines.emplace_back(std::move(line));
+            }
+        }
+
+        const auto desired_entries = desired_camera_config_entries(
+            camera_distance,
+            side_offset,
+            camera_height,
+            fixed_yaw_offset);
+
+        auto camera_section_start = lines.size();
+        auto camera_section_end = lines.size();
+        auto found_camera_section = false;
+
+        for (auto index = 0U; index < lines.size(); ++index)
+        {
+            const auto stripped = trim(lines[index]);
+            if (const auto section_name = parse_ini_section_name(stripped))
+            {
+                if (found_camera_section)
+                {
+                    camera_section_end = index;
+                    break;
+                }
+
+                if (*section_name == "camera")
+                {
+                    found_camera_section = true;
+                    camera_section_start = index;
+                    camera_section_end = lines.size();
+                }
+            }
+        }
+
+        if (!found_camera_section)
+        {
+            if (!lines.empty() && !trim(lines.back()).empty())
+            {
+                lines.emplace_back("");
+            }
+            lines.emplace_back("[Camera]");
+            for (const auto& [name, value] : desired_entries)
+            {
+                lines.emplace_back(std::format("{} = {}", name, value));
+            }
+        }
+        else
+        {
+            std::unordered_set<std::string> seen_keys{};
+            for (auto index = camera_section_start + 1; index < camera_section_end; ++index)
+            {
+                const auto stripped = trim(lines[index]);
+                if (stripped.empty() || stripped[0] == '#' || stripped[0] == ';')
+                {
+                    continue;
+                }
+
+                const auto equals = stripped.find('=');
+                if (equals == std::string::npos)
+                {
+                    continue;
+                }
+
+                const auto normalized_name = normalize_config_key(std::string_view{stripped}.substr(0, equals));
+                for (const auto& [name, value] : desired_entries)
+                {
+                    if (normalized_name == normalize_config_key(name))
+                    {
+                        lines[index] = std::format("{} = {}", name, value);
+                        seen_keys.insert(name);
+                        break;
+                    }
+                }
+            }
+
+            std::vector<std::string> missing_lines{};
+            for (const auto& [name, value] : desired_entries)
+            {
+                if (!seen_keys.contains(name))
+                {
+                    missing_lines.emplace_back(std::format("{} = {}", name, value));
+                }
+            }
+
+            lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(camera_section_end), missing_lines.begin(), missing_lines.end());
+        }
+
+        std::ofstream file{config_path, std::ios::binary | std::ios::trunc};
+        if (!file)
+        {
+            Output::send<LogLevel::Warning>(
+                STR("[AbioticThirdPersonCpp] [CAMERA-CONFIG] failed to save config at {}\n"),
+                config_path.wstring());
+            return;
+        }
+
+        for (const auto& line : lines)
+        {
+            file << line << '\n';
+        }
+
+        Output::send<LogLevel::Warning>(
+            STR("[AbioticThirdPersonCpp] [CAMERA-CONFIG] saved by {} -> distance={} side={} height={} fixedYaw={} at {}\n"),
+            action_label,
+            RC::to_wstring(format_config_number(camera_distance)),
+            RC::to_wstring(format_config_number(side_offset)),
+            RC::to_wstring(format_config_number(camera_height)),
+            RC::to_wstring(format_config_number(fixed_yaw_offset)),
+            config_path.wstring());
     }
 
     auto parse_hotkey_chord(std::string_view chord) -> HotkeyParseResult
@@ -778,7 +1108,7 @@ namespace RC::AbioticThirdPersonCpp
     AbioticThirdPersonCpp::AbioticThirdPersonCpp()
     {
         ModName = STR("AbioticThirdPersonCpp");
-        ModVersion = STR("0.10.4");
+        ModVersion = STR("0.10.5");
         ModAuthors = STR("OpenAI");
         ModDescription = STR("UE4SS C++ third-person camera toggle with fixed yaw facing offset and movement compensation for Abiotic Factor.");
         m_native_detours.set_third_person_enabled(false);
@@ -789,20 +1119,64 @@ namespace RC::AbioticThirdPersonCpp
 
     auto AbioticThirdPersonCpp::on_unreal_init() -> void
     {
+        load_camera_config();
         Output::send<LogLevel::Warning>(
-            STR("[AbioticThirdPersonCpp] Unreal initialized. Release path: camera=100 rel=(0,30,40), configurable hotkeys loaded from config.ini.\n"));
+            STR("[AbioticThirdPersonCpp] Unreal initialized. Release path: {}, facing={}, configurable hotkeys loaded from config.ini.\n"),
+            format_camera_preset_state(),
+            format_facing_preset_state());
         register_hotkeys();
 
         Hook::RegisterEngineTickPostCallback([this](UEngine*, float) {
             process_game_thread_work();
         });
+        Hook::RegisterGameViewportClientTickPostCallback([this](UGameViewportClient*, float) {
+            process_game_thread_work();
+        });
 
-        Output::send<LogLevel::Warning>(STR("[AbioticThirdPersonCpp] Registered EngineTick game-thread worker.\n"));
+        Output::send<LogLevel::Warning>(
+            STR("[AbioticThirdPersonCpp] Registered EngineTick and GameViewportClientTick game-thread workers.\n"));
     }
 
     auto AbioticThirdPersonCpp::on_update() -> void
     {
         // UE object calls are unsafe here; EngineTick handles game-thread work.
+    }
+
+    auto AbioticThirdPersonCpp::load_camera_config() -> void
+    {
+        const auto values = read_camera_config();
+        if (values.camera_distance)
+        {
+            m_camera_target_arm_length = *values.camera_distance;
+        }
+        if (values.side_offset)
+        {
+            m_camera_relative_y = *values.side_offset;
+        }
+        if (values.camera_height)
+        {
+            m_camera_relative_z = *values.camera_height;
+        }
+        if (values.fixed_yaw_offset)
+        {
+            m_fixed_yaw_offset = *values.fixed_yaw_offset;
+            apply_current_facing_offset_preset();
+        }
+
+        Output::send<LogLevel::Warning>(
+            STR("[AbioticThirdPersonCpp] [CAMERA-CONFIG] active values -> {} {}\n"),
+            format_camera_preset_state(),
+            format_facing_preset_state());
+    }
+
+    auto AbioticThirdPersonCpp::save_camera_config(const std::wstring& action_label) const -> void
+    {
+        write_camera_config(
+            m_camera_target_arm_length,
+            m_camera_relative_y,
+            m_camera_relative_z,
+            m_fixed_yaw_offset,
+            action_label);
     }
 
     auto AbioticThirdPersonCpp::process_game_thread_work() -> void
@@ -1255,6 +1629,7 @@ namespace RC::AbioticThirdPersonCpp
         const auto delta = static_cast<float>(steps) * kTargetArmLengthStep;
         const auto next_value = m_camera_target_arm_length + delta;
         m_camera_target_arm_length = next_value < kMinTargetArmLength ? kMinTargetArmLength : next_value;
+        save_camera_config(STR("CameraDistance adjust"));
         reapply_camera_preset_if_needed(std::format(L"TargetArmLength {:+.0f}", delta));
     }
 
@@ -1267,6 +1642,7 @@ namespace RC::AbioticThirdPersonCpp
 
         const auto delta = static_cast<double>(steps) * kCameraYStep;
         m_camera_relative_y += delta;
+        save_camera_config(STR("CameraSide adjust"));
         reapply_camera_preset_if_needed(std::format(L"RelativeLocation.Y {:+.0f}", delta));
     }
 
@@ -1279,6 +1655,7 @@ namespace RC::AbioticThirdPersonCpp
 
         const auto delta = static_cast<double>(steps) * kCameraZStep;
         m_camera_relative_z += delta;
+        save_camera_config(STR("CameraHeight adjust"));
         reapply_camera_preset_if_needed(std::format(L"RelativeLocation.Z {:+.0f}", delta));
     }
 
@@ -1289,6 +1666,7 @@ namespace RC::AbioticThirdPersonCpp
         m_camera_relative_y = kBaselineCameraRelativeY;
         m_camera_relative_z = kBaselineCameraRelativeZ;
         m_fixed_yaw_offset = 0.0;
+        save_camera_config(STR("FullReset"));
         apply_fixed_yaw_offset(STR("Fixed yaw reset by full preset reset"));
         reapply_camera_preset_if_needed(STR("Reset baseline"));
     }
@@ -1296,18 +1674,21 @@ namespace RC::AbioticThirdPersonCpp
     auto AbioticThirdPersonCpp::on_target_arm_length_reset_requested() -> void
     {
         m_camera_target_arm_length = kBaselineTargetArmLength;
+        save_camera_config(STR("CameraDistance reset"));
         reapply_camera_preset_if_needed(STR("TargetArmLength reset"));
     }
 
     auto AbioticThirdPersonCpp::on_camera_y_reset_requested() -> void
     {
         m_camera_relative_y = kBaselineCameraRelativeY;
+        save_camera_config(STR("CameraSide reset"));
         reapply_camera_preset_if_needed(STR("RelativeLocation.Y reset"));
     }
 
     auto AbioticThirdPersonCpp::on_camera_z_reset_requested() -> void
     {
         m_camera_relative_z = kBaselineCameraRelativeZ;
+        save_camera_config(STR("CameraHeight reset"));
         reapply_camera_preset_if_needed(STR("RelativeLocation.Z reset"));
     }
 
@@ -1320,12 +1701,14 @@ namespace RC::AbioticThirdPersonCpp
 
         const auto delta = static_cast<double>(steps) * kFixedYawOffsetStep;
         m_fixed_yaw_offset += delta;
+        save_camera_config(STR("FixedYaw adjust"));
         apply_fixed_yaw_offset(std::format(L"Fixed yaw {:+.0f}", delta));
     }
 
     auto AbioticThirdPersonCpp::on_fixed_yaw_offset_reset_requested() -> void
     {
         m_fixed_yaw_offset = 0.0;
+        save_camera_config(STR("FixedYaw reset"));
         apply_fixed_yaw_offset(STR("Fixed yaw reset"));
     }
 } // namespace RC::AbioticThirdPersonCpp

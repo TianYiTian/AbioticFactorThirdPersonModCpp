@@ -66,6 +66,8 @@ namespace RC::AbioticThirdPersonCpp
         auto request_camera_z_reset() -> void;
         auto request_fixed_yaw_offset_adjust(int steps) -> void;
         auto request_fixed_yaw_offset_reset() -> void;
+        auto load_camera_config() -> void;
+        auto save_camera_config(const std::wstring& action_label) const -> void;
         auto process_game_thread_work() -> void;
         auto has_pending_game_thread_work() const -> bool;
         auto on_toggle_requested() -> void;
