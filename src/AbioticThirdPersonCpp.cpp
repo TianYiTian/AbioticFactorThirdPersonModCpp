@@ -1108,7 +1108,7 @@ namespace RC::AbioticThirdPersonCpp
     AbioticThirdPersonCpp::AbioticThirdPersonCpp()
     {
         ModName = STR("AbioticThirdPersonCpp");
-        ModVersion = STR("0.10.5");
+        ModVersion = STR("0.10.6");
         ModAuthors = STR("OpenAI");
         ModDescription = STR("UE4SS C++ third-person camera toggle with fixed yaw facing offset and movement compensation for Abiotic Factor.");
         m_native_detours.set_third_person_enabled(false);
